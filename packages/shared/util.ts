@@ -1,6 +1,7 @@
 interface Logger {
   logInfo: (message: string) => void
   logError: (message: string) => void
+  logDebug?: (message: string) => void
 }
 
 let logger: Logger = {
@@ -16,7 +17,10 @@ let logger: Logger = {
   debugEnabled = false
 
 export function logDebug(message: any) {
-  if (debugEnabled) {
+  if (logger.logDebug) {
+    // gating is delegated to the logger, e.g. homebridge's -D flag
+    logger.logDebug(message)
+  } else if (debugEnabled) {
     logger.logInfo(message)
   }
 }

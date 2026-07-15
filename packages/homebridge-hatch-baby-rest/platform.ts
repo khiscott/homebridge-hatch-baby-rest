@@ -36,6 +36,9 @@ export class HatchBabyRestPlatform implements DynamicPlatformPlugin {
       logError(message) {
         log.error(message)
       },
+      logDebug(message) {
+        log.debug(message)
+      },
     })
 
     if (!config) {
