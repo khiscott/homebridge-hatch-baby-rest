@@ -12,14 +12,13 @@ import {
   Product,
 } from '../shared/hatch-sleep-types.ts'
 import { thingShadow as AwsIotDevice } from 'aws-iot-device-sdk'
-import { logDebug, logError, logInfo } from '../shared/util.ts'
+import { delay, logDebug, logError, logInfo } from '../shared/util.ts'
 import { RestPlus } from './rest-plus.ts'
 import { RestIot } from './rest-iot.ts'
 import { RestMini } from './rest-mini.ts'
 import { Restore } from './restore.ts'
 import { BehaviorSubject } from 'rxjs'
 import { IotDevice } from './iot-device.ts'
-import { debounceTime } from 'rxjs/operators'
 
 export interface ApiConfig extends EmailAuth {
   debug?: boolean
@@ -111,56 +110,113 @@ export class HatchBabyApi {
   }
 
   async getOnIotClient() {
-    // eslint-disable-next-line prefer-const
-    let onIotClient: BehaviorSubject<AwsIotDevice> | undefined
+    /* eslint-disable prefer-const */
+    let onIotClient: BehaviorSubject<AwsIotDevice> | undefined,
+      refreshTimeout: ReturnType<typeof setTimeout> | undefined,
+      offlineTimeout: ReturnType<typeof setTimeout> | undefined,
+      replacingClient = false,
+      replaceIotClient: (reason: string) => Promise<void>
+    /* eslint-enable prefer-const */
 
-    const createNewIotClient = async (): Promise<AwsIotDevice> => {
+    const scheduleRefresh = () => {
+        clearTimeout(refreshTimeout)
+        refreshTimeout = setTimeout(() => {
+          replaceIotClient('scheduled credential refresh').catch(logError)
+        }, iotClientRefreshPeriod)
+        refreshTimeout.unref?.()
+      },
+      createNewIotClient = async (): Promise<AwsIotDevice> => {
+        try {
+          const previousMqttClient = onIotClient?.getValue()
+          if (previousMqttClient) {
+            try {
+              previousMqttClient.end()
+            } catch (e: unknown) {
+              logError('Failed to end previous MQTT Client')
+              logError(e)
+            }
+          }
+
+          logDebug('Creating new MQTT Client')
+
+          const mqttClient = await this.createAwsIotClient()
+
+          mqttClient.on('error', (error) => {
+            if (error.message.includes('(403)')) {
+              logError('MQTT Client No Longer Authorized')
+            } else {
+              logError('MQTT Error:')
+              logError(error)
+            }
+
+            replaceIotClient('MQTT error').catch(logError)
+          })
+
+          // If the connection drops and does not recover on its own within
+          // 2 minutes, assume the client is dead (e.g. expired credentials
+          // that fail reconnection without emitting an error) and replace it.
+          mqttClient.on('offline', () => {
+            logDebug('MQTT client offline')
+            clearTimeout(offlineTimeout)
+            offlineTimeout = setTimeout(
+              () => {
+                replaceIotClient('MQTT client offline for 2 minutes').catch(
+                  logError,
+                )
+              },
+              2 * 60 * 1000,
+            )
+            offlineTimeout.unref?.()
+          })
+
+          mqttClient.on('connect', () => {
+            clearTimeout(offlineTimeout)
+          })
+
+          logDebug('Created new MQTT Client')
+          return mqttClient
+        } catch (e) {
+          logError('Failed to Create an MQTT Client')
+          logError(e)
+          throw e
+        }
+      }
+
+    replaceIotClient = async (reason: string) => {
+      if (replacingClient) {
+        return
+      }
+      replacingClient = true
+      clearTimeout(offlineTimeout)
+      logDebug(`Replacing MQTT client (${reason})`)
+
       try {
-        const previousMqttClient = onIotClient?.getValue()
-        if (previousMqttClient) {
+        // Retry indefinitely with capped backoff. A single failed attempt
+        // (network blip, Hatch API outage) must never permanently kill the
+        // connection - that previously required a homebridge restart.
+        for (let attempt = 1; ; attempt++) {
           try {
-            previousMqttClient.end()
-          } catch (e: unknown) {
-            logError('Failed to end previous MQTT Client')
-            logError(e)
+            const client = await createNewIotClient()
+            onIotClient?.next(client)
+            scheduleRefresh()
+            return
+          } catch (_) {
+            const backoffMs = Math.min(attempt * 30 * 1000, 5 * 60 * 1000)
+            logError(
+              `Failed to replace MQTT client (attempt ${attempt}). Retrying in ${
+                backoffMs / 1000
+              } seconds`,
+            )
+            await delay(backoffMs)
           }
         }
-
-        logDebug('Creating new MQTT Client')
-
-        const mqttClient = await this.createAwsIotClient()
-
-        mqttClient.on('error', async (error) => {
-          if (error.message.includes('(403)')) {
-            logError('MQTT Client No Longer Authorized')
-          } else {
-            logError('MQTT Error:')
-            logError(error)
-          }
-
-          try {
-            onIotClient?.next(await createNewIotClient())
-          } catch (_) {
-            // ignore, already logged
-          }
-        })
-
-        logDebug('Created new MQTT Client')
-        return mqttClient
-      } catch (e) {
-        logError('Failed to Create an MQTT Client')
-        logError(e)
-        throw e
+      } finally {
+        replacingClient = false
       }
     }
 
     onIotClient = new BehaviorSubject<AwsIotDevice>(await createNewIotClient())
-
-    onIotClient.pipe(debounceTime(iotClientRefreshPeriod)).subscribe(() => {
-      createNewIotClient()
-        .then((client) => onIotClient?.next(client))
-        .catch(logError)
-    })
+    scheduleRefresh()
 
     return onIotClient
   }

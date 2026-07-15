@@ -116,28 +116,47 @@ export class IotDevice<T> {
       )
     })
 
+    let registered = false
+    const registration = new Promise((resolve) => {
+      mqttClient.on('connect', () => {
+        if (registered) {
+          // 'connect' also fires on reconnect - only register once per client
+          return
+        }
+        registered = true
+
+        mqttClient.register(thingName, {}, () => {
+          getClientToken = mqttClient.get(thingName)!
+          resolve(
+            firstValueFrom(
+              this.onStatusToken.pipe(
+                filter((token) => token === getClientToken),
+              ),
+            ),
+          )
+        })
+      })
+    })
+
     this.previousUpdatePromise = this.previousUpdatePromise
       .catch((_) => {
         // ignore errors, they shouldn't be possible
         void _
       })
-      .then(
-        () =>
-          new Promise((resolve) => {
-            mqttClient.on('connect', () => {
-              mqttClient.register(thingName, {}, () => {
-                getClientToken = mqttClient.get(thingName)!
-                resolve(
-                  firstValueFrom(
-                    this.onStatusToken.pipe(
-                      filter((token) => token === getClientToken),
-                    ),
-                  ),
-                )
-              })
-            })
+      .then(() => {
+        // Never let a client that fails to connect/register block the update
+        // queue forever - wait a max of 60 seconds for initial registration
+        return Promise.race([
+          registration,
+          delay(60000).then(() => {
+            if (!registered) {
+              logDebug(
+                `Timed out waiting for MQTT registration of ${this.name}`,
+              )
+            }
           }),
-      )
+        ])
+      })
   }
 
   getCurrentState() {
